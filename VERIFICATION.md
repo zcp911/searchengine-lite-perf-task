@@ -65,3 +65,11 @@ plus a fresh (post-warm-up) query set.
 | baseline, only top-k switched to heapq.nsmallest | 4 perf tests still fail (1.0x) |
 | reference but phrase query treated as OR | tests 05/06/07/12: 3 of 4 fail |
 | reference but tie-break doc_id descending | test 14 fails |
+
+
+## 7. Packaging notes (post-delivery fixes, commit d... see git log)
+
+- `environment/Dockerfile`: installs `git` explicitly (`python:3.11-slim` has none) —
+  the image runs `git init` at build time and `solution/solve.sh` applies the patch with `git apply`.
+- `task.toml`: `[verifier] environment_mode = "shared"` so the verifier runs in the same
+  container and finds `/app/repo` (the hidden tests default to `SE_REPO=/app/repo`).
