@@ -1,0 +1,260 @@
+FILE: searchengine_lite/index.py
+```python
+"""Index construction.
+
+The index stores postings for compatibility, plus precomputed BM25 term
+contributions and token positions so query execution never re-tokenizes
+documents.
+"""
+
+import math
+
+from .tokenizer import tokenize
+
+BM25_K1 = 1.5
+BM25_B = 0.75
+
+
+class Index:
+    """In-memory search index.
+
+    Public attributes (kept stable):
+        doc_count: int
+        avgdl: float
+        doc_lens: list[int]
+        postings: dict[str, list[int]]   # term -> ascending doc ids
+    """
+
+    def __init__(self, docs):
+        docs = list(docs)
+        n_docs = len(docs)
+        self.doc_count = n_docs
+        self._docs = docs
+
+        doc_lens = [0] * n_docs
+        postings = {}
+        posting_tfs = {}
+        positions = []
+
+        for doc_id, text in enumerate(docs):
+            toks = tokenize(text)
+            doc_lens[doc_id] = len(toks)
+
+            tf_map = {}
+            pos_map = {}
+            for pos, tok in enumerate(toks):
+                tf_map[tok] = tf_map.get(tok, 0) + 1
+                plist = pos_map.get(tok)
+                if plist is None:
+                    pos_map[tok] = [pos]
+                else:
+                    plist.append(pos)
+
+            positions.append(pos_map)
+
+            for tok, tf in tf_map.items():
+                ids = postings.get(tok)
+                if ids is None:
+                    postings[tok] = [doc_id]
+                    posting_tfs[tok] = [tf]
+                else:
+                    ids.append(doc_id)
+                    posting_tfs[tok].append(tf)
+
+        self.doc_lens = doc_lens
+        self.postings = postings
+        avgdl = (sum(doc_lens) / n_docs) if n_docs else 0.0
+        self.avgdl = avgdl
+
+        if avgdl > 0.0:
+            norms = [
+                BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl)
+                for dl in doc_lens
+            ]
+        else:
+            norms = [0.0] * n_docs
+
+        posting_scores = {}
+        doc_scores = [{} for _ in range(n_docs)]
+
+        for term, ids in postings.items():
+            df = len(ids)
+            idf = math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+            const = idf * (BM25_K1 + 1.0)
+            tfs = posting_tfs[term]
+            slist = []
+            for i, doc_id in enumerate(ids):
+                tf = tfs[i]
+                score = const * tf / (tf + norms[doc_id])
+                slist.append(score)
+                doc_scores[doc_id][term] = score
+            posting_scores[term] = slist
+
+        self._posting_scores = posting_scores
+        self._doc_scores = doc_scores
+        self._positions = positions
+
+    def search(self, query: str, k: int = 10):
+        from .query import search
+
+        return search(self, query, k)
+```
+
+FILE: searchengine_lite/query.py
+```python
+"""Fast query execution using precomputed BM25 contributions and positions."""
+
+import math
+from heapq import nsmallest
+
+from .index import BM25_B, BM25_K1
+from .tokenizer import tokenize
+
+
+def _idf(n_docs: int, df: int) -> float:
+    return math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+
+
+def _bm25(tf: int, dl: int, avgdl: float, idf: float) -> float:
+    denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl)
+    return idf * tf * (BM25_K1 + 1.0) / denom
+
+
+def _dedupe(terms):
+    seen = set()
+    out = []
+    for t in terms:
+        if t not in seen:
+            seen.add(t)
+            out.append(t)
+    return out
+
+
+def _rank_key(kv):
+    return (-kv[1], kv[0])
+
+
+def _rank_scores(scores, k):
+    if not scores:
+        return []
+    if k >= len(scores):
+        return sorted(scores.items(), key=_rank_key)
+    return nsmallest(k, scores.items(), key=_rank_key)
+
+
+def _rank_single(docs, score_list, k):
+    if not docs:
+        return []
+    pairs = zip(docs, score_list)
+    if k >= len(docs):
+        return sorted(pairs, key=_rank_key)
+    return nsmallest(k, pairs, key=_rank_key)
+
+
+def _phrase_matches(pos_map, terms):
+    m = len(terms)
+    if m == 1:
+        return bool(pos_map.get(terms[0]))
+
+    if m == 2:
+        first = pos_map.get(terms[0])
+        second = pos_map.get(terms[1])
+        if not first or not second:
+            return False
+        for p in first:
+            if p + 1 in second:
+                return True
+        return False
+
+    plists = []
+    for t in terms:
+        pl = pos_map.get(t)
+        if not pl:
+            return False
+        plists.append(pl)
+
+    for p in plists[0]:
+        for j in range(1, m):
+            if p + j not in plists[j]:
+                break
+        else:
+            return True
+    return False
+
+
+def search(index, query: str, k: int = 10):
+    if k <= 0:
+        return []
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    phrase_mode = q.startswith('"') and q.endswith('"') and len(q) >= 2
+    terms = tokenize(q[1:-1] if phrase_mode else q)
+    if not terms:
+        return []
+
+    postings = index.postings
+    posting_scores = index._posting_scores
+
+    if phrase_mode:
+        if len(terms) == 1:
+            t = terms[0]
+            if t not in postings:
+                return []
+            return _rank_single(postings[t], posting_scores[t], k)
+
+        score_terms = _dedupe(terms)
+        plists = []
+        for t in score_terms:
+            ids = postings.get(t)
+            if not ids:
+                return []
+            plists.append(ids)
+
+        if len(plists) == 1:
+            candidates = plists[0]
+        else:
+            plists.sort(key=len)
+            cand_set = set(plists[0])
+            for ids in plists[1:]:
+                cand_set.intersection_update(ids)
+                if not cand_set:
+                    return []
+            candidates = cand_set
+
+        positions = index._positions
+        doc_scores = index._doc_scores
+        scores = {}
+        single_score_term = len(score_terms) == 1
+        only_term = score_terms[0]
+
+        for doc_id in candidates:
+            if not _phrase_matches(positions[doc_id], terms):
+                continue
+            ds = doc_scores[doc_id]
+            if single_score_term:
+                scores[doc_id] = ds[only_term]
+            else:
+                total = 0.0
+                for t in score_terms:
+                    total += ds[t]
+                scores[doc_id] = total
+        return _rank_scores(scores, k)
+
+    score_terms = _dedupe(terms)
+    known = [t for t in score_terms if t in postings]
+    if not known:
+        return []
+    if len(known) == 1:
+        t = known[0]
+        return _rank_single(postings[t], posting_scores[t], k)
+
+    scores = {}
+    for t in known:
+        docs_list = postings[t]
+        slist = posting_scores[t]
+        for doc_id, score in zip(docs_list, slist):
+            scores[doc_id] = scores.get(doc_id, 0.0) + score
+    return _rank_scores(scores, k)
+```

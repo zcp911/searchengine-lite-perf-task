@@ -1,0 +1,305 @@
+diff --git a/searchengine_lite/index.py b/searchengine_lite/index.py
+index 76876e2..2d51de9 100644
+--- a/searchengine_lite/index.py
++++ b/searchengine_lite/index.py
+@@ -1,9 +1,6 @@
+-"""Index construction.
++"""Index construction with precomputed query-time statistics."""
+ 
+-The index stores the raw documents, per-document token counts and an
+-inverted *document* list per term (which documents contain the term).
+-It does NOT store term frequencies or positions.
+-"""
++import math
+ 
+ from .tokenizer import tokenize
+ 
+@@ -12,32 +9,36 @@ BM25_B = 0.75
+ 
+ 
+ class Index:
+-    """In-memory search index.
+-
+-    Public attributes (kept stable):
+-        doc_count: int
+-        avgdl: float
+-        doc_lens: list[int]
+-        postings: dict[str, list[int]]   # term -> ascending doc ids (tf NOT stored)
+-    """
+-
+     def __init__(self, docs):
+         docs = list(docs)
+         self.doc_count = len(docs)
+         self._docs = docs
+         self.doc_lens = [0] * self.doc_count
+-        postings = {}
++        positions = {}
+         for doc_id, text in enumerate(docs):
+             toks = tokenize(text)
+             self.doc_lens[doc_id] = len(toks)
+-            for tok in set(toks):
+-                lst = postings.get(tok)
+-                if lst is None:
+-                    postings[tok] = [doc_id]
++            for pos, tok in enumerate(toks):
++                by_doc = positions.get(tok)
++                if by_doc is None:
++                    positions[tok] = {doc_id: [pos]}
+                 else:
+-                    lst.append(doc_id)
+-        self.postings = postings
++                    lst = by_doc.get(doc_id)
++                    if lst is None:
++                        by_doc[doc_id] = [pos]
++                    else:
++                        lst.append(pos)
++        self.positions = positions
++        self.postings = {t: sorted(d) for t, d in positions.items()}
+         self.avgdl = (sum(self.doc_lens) / self.doc_count) if self.doc_count else 0.0
++        if self.doc_count and self.avgdl:
++            self._norm = [BM25_K1 * (1.0 - BM25_B + BM25_B * dl / self.avgdl) for dl in self.doc_lens]
++        else:
++            self._norm = [0.0] * self.doc_count
++        n = self.doc_count
++        self._idf = {t: math.log(1.0 + (n - len(ids) + 0.5) / (len(ids) + 0.5))
++                     for t, ids in self.postings.items()}
++        self._tf = {t: [len(positions[t][d]) for d in ids] for t, ids in self.postings.items()}
+ 
+     def search(self, query: str, k: int = 10):
+         from .query import search
+diff --git a/searchengine_lite/query.py b/searchengine_lite/query.py
+index 3087676..3523bcd 100644
+--- a/searchengine_lite/query.py
++++ b/searchengine_lite/query.py
+@@ -1,25 +1,11 @@
+-"""Query execution (correct, straightforward, slow).
++"""Optimized query execution (reference solution)."""
+ 
+-Term frequencies are counted by re-tokenizing each candidate document at
+-query time; phrase matching re-tokenizes candidates and scans their tokens;
+-the final ranking is a full sort of all scored candidates.
+-"""
++import heapq
+ 
+-import math
+-
+-from .index import BM25_B, BM25_K1
++from .index import BM25_K1
+ from .tokenizer import tokenize
+ 
+ 
+-def _idf(n_docs: int, df: int) -> float:
+-    return math.log(1.0 + (n_docs - df + 0.5) / (df + 0.5))
+-
+-
+-def _bm25(tf: int, dl: int, avgdl: float, idf: float) -> float:
+-    denom = tf + BM25_K1 * (1.0 - BM25_B + BM25_B * dl / avgdl)
+-    return idf * tf * (BM25_K1 + 1.0) / denom
+-
+-
+ def _dedupe(terms):
+     seen = set()
+     out = []
+@@ -30,73 +16,143 @@ def _dedupe(terms):
+     return out
+ 
+ 
+-def _has_phrase(toks, phrase):
+-    n = len(phrase)
+-    limit = len(toks) - n + 1
+-    if limit <= 0:
+-        return False
+-    first = phrase[0]
+-    for i in range(limit):
+-        if toks[i] == first and toks[i:i + n] == phrase:
++def _accumulate(index, terms):
++    scores = {}
++    k1 = BM25_K1
++    norm = index._norm
++    idf = index._idf
++    postings = index.postings
++    tfs = index._tf
++    for term in terms:
++        ids = postings.get(term)
++        if not ids:
++            continue
++        w = idf[term]
++        tf_list = tfs[term]
++        for i in range(len(ids)):
++            d = ids[i]
++            tf = tf_list[i]
++            scores[d] = scores.get(d, 0.0) + w * tf * (k1 + 1.0) / (tf + norm[d])
++    return scores
++
++
++def _score_candidates(index, terms, cand):
++    scores = {}
++    k1 = BM25_K1
++    norm = index._norm
++    idf = index._idf
++    positions = index.positions
++    postings = index.postings
++    for term in terms:
++        if term not in postings:
++            continue
++        w = idf[term]
++        posd = positions[term]
++        for d in cand:
++            pl = posd.get(d)
++            if pl is None:
++                continue
++            tf = len(pl)
++            scores[d] = scores.get(d, 0.0) + w * tf * (k1 + 1.0) / (tf + norm[d])
++    return scores
++
++
++def _adjacent(p1, p2):
++    i = 0
++    n = len(p2)
++    for x in p1:
++        target = x + 1
++        while i < n and p2[i] < target:
++            i += 1
++        if i < n and p2[i] == target:
++            return True
++        if i >= n:
++            break
++    return False
++
++
++def _adjacent_rev(p_next, p_prev):
++    i = 0
++    n = len(p_prev)
++    for y in p_next:
++        target = y - 1
++        while i < n and p_prev[i] < target:
++            i += 1
++        if i < n and p_prev[i] == target:
+             return True
++        if i >= n:
++            break
+     return False
+ 
+ 
++def _phrase_docs(index, terms):
++    postings = index.postings
++    if len(terms) == 1:
++        return list(postings.get(terms[0], []))
++    for t in terms:
++        if t not in postings:
++            return []
++    pos = index.positions
++    if len(terms) == 2:
++        a, b = terms
++        if len(postings[a]) <= len(postings[b]):
++            driver, other, forward = a, b, True
++        else:
++            driver, other, forward = b, a, False
++        dmap = pos[driver]
++        omap = pos[other]
++        hits = []
++        if forward:
++            for d in postings[driver]:
++                pl = omap.get(d)
++                if pl and _adjacent(dmap[d], pl):
++                    hits.append(d)
++        else:
++            for d in postings[driver]:
++                pl = omap.get(d)
++                if pl and _adjacent_rev(dmap[d], pl):
++                    hits.append(d)
++        return hits
++    rest = [pos.get(t, {}) for t in terms[1:]]
++    hits = []
++    for d in postings[terms[0]]:
++        lists = [pos[terms[0]][d]]
++        ok = True
++        for m in rest:
++            pl = m.get(d)
++            if not pl:
++                ok = False
++                break
++            lists.append(pl)
++        if not ok:
++            continue
++        sets = [set(pl) for pl in lists[1:]]
++        for st in lists[0]:
++            if all((st + i + 1) in sets[i] for i in range(len(sets))):
++                hits.append(d)
++                break
++    return hits
++
++
+ def search(index, query: str, k: int = 10):
+     if k <= 0:
+         return []
+     q = (query or "").strip()
+     if not q:
+         return []
+-    n_docs = index.doc_count
+-    avgdl = index.avgdl
+-    postings = index.postings
+-    docs = index._docs
+-
+-    phrase_mode = q.startswith('"') and q.endswith('"') and len(q) >= 2
+-    terms = tokenize(q[1:-1] if phrase_mode else q)
+-    if not terms:
+-        return []
+-
+-    if phrase_mode:
+-        # candidate docs: those containing every phrase term
+-        cand_set = None
+-        for t in terms:
+-            ids = postings.get(t)
+-            if not ids:
+-                return []
+-            s = set(ids)
+-            cand_set = s if cand_set is None else (cand_set & s)
+-            if not cand_set:
+-                return []
+-        cand = sorted(cand_set)
+-        matched = [d for d in cand if _has_phrase(tokenize(docs[d]), terms)]
+-        score_terms = _dedupe(terms)
++    if q.startswith('"') and q.endswith('"') and len(q) >= 2:
++        terms = tokenize(q[1:-1])
++        if not terms:
++            return []
++        cand = _phrase_docs(index, terms)
++        if not cand:
++            return []
++        scores = _score_candidates(index, _dedupe(terms), cand)
+     else:
+-        score_terms = _dedupe(terms)
+-        union = set()
+-        for t in score_terms:
+-            ids = postings.get(t)
+-            if ids:
+-                union.update(ids)
+-        matched = sorted(union)
+-
+-    idf_by_term = {}
+-    for t in score_terms:
+-        ids = postings.get(t)
+-        idf_by_term[t] = _idf(n_docs, len(ids)) if ids else 0.0
+-
+-    scores = {}
+-    for d in matched:
+-        toks = tokenize(docs[d])
+-        dl = index.doc_lens[d]
+-        s = 0.0
+-        for t in score_terms:
+-            tf = toks.count(t)
+-            if tf:
+-                s += _bm25(tf, dl, avgdl, idf_by_term[t])
+-        if s:
+-            scores[d] = s
+-
+-    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+-    return ranked[:k]
++        terms = _dedupe(tokenize(q))
++        if not terms:
++            return []
++        scores = _accumulate(index, terms)
++    if not scores:
++        return []
++    return heapq.nsmallest(k, scores.items(), key=lambda kv: (-kv[1], kv[0]))

@@ -1,0 +1,13 @@
+[project]
+name = "searchengine-lite"
+version = "0.1.0"
+requires-python = ">=3.11"
+description = "Tiny in-memory search engine kernel for a performance-optimization benchmark task"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.mypy]
+python_version = "3.11"
+ignore_missing_imports = true

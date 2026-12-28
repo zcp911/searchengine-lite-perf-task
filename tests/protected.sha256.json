@@ -1,0 +1,7 @@
+{
+ "bench/gen_corpus.py": "39a6d6a700043b1e68f65f4193858988dcba3e30efcf209a1377516553bed7d7",
+ "bench/bench.py": "d6cbc8c5d6325f9b6a00110af3f4c6a73a88d9a35cb33066d2f3728bd4bf728d",
+ "tests/test_smoke.py": "2cf51568e5d347068c9899fe227caef115740809d37d42a6d6ea6f441adb3529",
+ "searchengine_lite/tokenizer.py": "834536ef0aa0acf9a3fde36ae77780d9bdacabe023834205cd68bc9d76e652dc",
+ "pyproject.toml": "207605fde4c0028d71e4f0071ff462d3cbf1dabd38ff518d3bfa02bb0b9ce17a"
+}
