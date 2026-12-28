@@ -40,6 +40,7 @@ tests fail with ratio 1.0x (candidate == reference implementation).
 | baseline | 0.32 s | 1.853 s | 1.0x |
 | reference (solution patch) | 0.67 s | 0.051 s | 36x |
 | deepseek-v4.1-flash attempt | 0.96 s | 0.071 s | 26x |
+| gpt-6.3-astra attempt (Codex CLI, 2 turns) | 0.60 s | 0.038 s | 47.5x |
 
 Hidden perf tests time candidate and `tests/baseline_ref.py` in the same process
 (min-of-2 batches) and require >= 10x on mixed, phrase and single-term workloads
@@ -50,11 +51,12 @@ plus a fresh (post-warm-up) query set.
     cd environment/repo && $PY -m pytest -q tests/test_smoke.py   # 6 passed (3.11 and 3.14)
     cd _refrepo        && $PY -m pytest -q tests/test_smoke.py   # 6 passed
 
-## 5. Strong-model attempt
+## 5. Strong-model attempts
 
-`attempts/strong-model-attempt.md` — deepseek-v4.1-flash, single shot, given only
-instruction + repo files: 20/20 hidden tests, 26x speedup. Raw output, pytest log
-and usage in `attempts/raw/`.
+- `attempts/strong-model-attempt.md` — deepseek-v4.1-flash, single shot, given only
+  instruction + repo files: 20/20 hidden tests, 26x. Raw output, pytest log, usage in `attempts/raw/`.
+- `attempts/astra-gpt-6.3-attempt.md` — gpt-6.3-astra (Codex CLI, 2 turns, Pirten channel):
+  20/20 hidden tests, 47.5x, net -27 lines. Raw round outputs in `attempts/raw/`.
 
 ## 6. Reverse checks (the verifier discriminates)
 
